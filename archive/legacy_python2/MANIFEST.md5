@@ -1,0 +1,5 @@
+b95cdb33c586486fbe65f02287f97992  conifer.py
+de396eec6f376fe798e4eb64e2242750  conifer_functions.py
+fba5f2794c49d7951251d8a52e74772d  scripts/02_create_conifer_file.py
+006a54d5f43fb5adc39acbe75eb02313  scripts/calc_rpkm.py
+247f1c467651f8554a37a6f562add897  scripts/do_conifer.sh

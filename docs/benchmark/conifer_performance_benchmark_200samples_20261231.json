@@ -1,0 +1,44 @@
+{
+ "settings": {
+  "samples": 200,
+  "reads": 10000000
+ },
+ "workers": 6,
+ "repeats": 3,
+ "platform": "linux",
+ "results": [
+  {
+   "stage": "rpkm_loading",
+   "old": {
+    "seconds": 4.152673281001626,
+    "max_rss_mb": 326.41015625,
+    "values": 38815000
+   },
+   "new": {
+    "seconds": 3.9995278359983786,
+    "max_rss_mb": 327.28125,
+    "values": 38815000
+   },
+   "new_parallel": {
+    "seconds": 1.816741163000188,
+    "max_rss_mb": 332.8984375,
+    "values": 38815000
+   }
+  },
+  {
+   "stage": "analyze",
+   "old": {
+    "seconds": 72.30800708900097,
+    "max_rss_mb": 655.63671875
+   },
+   "new": {
+    "seconds": 6.1511207219991775,
+    "max_rss_mb": 580.59765625
+   },
+   "new_parallel": {
+    "seconds": 5.278908258000229,
+    "max_rss_mb": 595.27734375
+   }
+  }
+ ]
+}

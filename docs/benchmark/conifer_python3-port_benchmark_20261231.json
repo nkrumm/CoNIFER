@@ -1,0 +1,119 @@
+{
+ "settings": {
+  "samples": 60,
+  "reads": 10000000
+ },
+ "workers": 6,
+ "repeats": 3,
+ "platform": "linux",
+ "results": [
+  {
+   "stage": "probe_loading",
+   "old": {
+    "seconds": 0.5467496530000062,
+    "max_rss_mb": 92.20703125,
+    "probes": 194075
+   },
+   "new": {
+    "seconds": 0.5372211280000556,
+    "max_rss_mb": 63.0234375,
+    "probes": 194075
+   }
+  },
+  {
+   "stage": "rpkm_loading",
+   "old": {
+    "seconds": 0.8985269740001058,
+    "max_rss_mb": 117.91015625,
+    "values": 11644500
+   },
+   "new": {
+    "seconds": 0.9028316399999312,
+    "max_rss_mb": 118.3984375,
+    "values": 11644500
+   },
+   "new_parallel": {
+    "seconds": 0.48244732300008764,
+    "max_rss_mb": 123.21484375,
+    "values": 11644500
+   }
+  },
+  {
+   "stage": "zscore",
+   "old": {
+    "seconds": 0.0066474830000515794,
+    "max_rss_mb": 206.875,
+    "sum": 55246.714694532675
+   },
+   "new": {
+    "seconds": 0.0037620919999881153,
+    "max_rss_mb": 207.0078125,
+    "sum": 55246.71469453268
+   }
+  },
+  {
+   "stage": "analyze",
+   "old": {
+    "seconds": 6.067405402000077,
+    "max_rss_mb": 247.02734375
+   },
+   "new": {
+    "seconds": 5.262616164000065,
+    "max_rss_mb": 240.6484375
+   },
+   "new_parallel": {
+    "seconds": 3.4008540170000288,
+    "max_rss_mb": 252.87109375
+   }
+  },
+  {
+   "stage": "calling",
+   "old": {
+    "seconds": 0.8849606750000021,
+    "max_rss_mb": 81.34765625,
+    "bytes": 1106
+   },
+   "new": {
+    "seconds": 0.2757233070001348,
+    "max_rss_mb": 161.7734375,
+    "bytes": 1106
+   }
+  },
+  {
+   "stage": "export",
+   "old": {
+    "seconds": 0.6402509120000559,
+    "max_rss_mb": 48.703125,
+    "bytes": 7680598
+   },
+   "new": {
+    "seconds": 0.2123090879999836,
+    "max_rss_mb": 149.0703125,
+    "bytes": 7680598
+   }
+  },
+  {
+   "stage": "rpkm_count",
+   "old": {
+    "seconds": 12.774566198000002,
+    "max_rss_mb": 77.98046875,
+    "reads": 8026265
+   },
+   "new": {
+    "seconds": 9.111435535000055,
+    "max_rss_mb": 111.203125,
+    "reads": 8026265
+   },
+   "new_parallel": {
+    "seconds": 3.7185682300000735,
+    "max_rss_mb": 102.78125,
+    "reads": 8026265
+   },
+   "new_index": {
+    "seconds": 2.046980443000166,
+    "max_rss_mb": 102.765625,
+    "reads": 8026265
+   }
+  }
+ ]
+}
