@@ -172,3 +172,46 @@ def test_duplicate_sample_names_raise(tmp_path):
 
 def test_chromosome_label_for_output():
     assert chromosome_label(23) == "chrX"
+
+
+@pytest.mark.parametrize(
+    "rows, columns, strength, svd",
+    [(2000, 12, 10.0, 1), (2000, 12, 10.0, 11), (150, 60, 5.0, 12), (3000, 100, 0.5, 12), (600, 300, 10.0, 12)],
+    ids=["小队列", "小队列移除全部允许的分量", "探针数接近样本数", "中等队列弱结构", "大队列强结构"],
+)
+def test_remove_components_matches_svd(rows, columns, strength, svd):
+    """用格拉姆矩阵特征分解移除主成分，与直接做奇异值分解的结果一致。
+
+    前者的主成分越强，特征分解的相对精度越重要，所以数据里加入强度为 strength 的共同主成分。
+    验收标准：重构数值的绝对差异不超过 1e-9，奇异值的相对差异不超过 1e-9。
+    """
+    rng = np.random.default_rng(rows + columns)
+    loading = rng.normal(size=(rows, 1)) * np.sqrt(strength)
+    z = loading @ rng.normal(size=(1, columns)) + rng.normal(size=(rows, columns))
+    z = (z - z.mean(axis=0)) / z.std(axis=0)
+    u, s, vt = np.linalg.svd(z, full_matrices=False)
+    expected = z - (u[:, :svd] * s[:svd]) @ vt[:svd]
+    singular, values = analysis.remove_components(z, svd, blas_threads=0)
+    np.testing.assert_allclose(values, expected, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(singular, s, rtol=1e-9, atol=0)
+
+
+def test_remove_nothing_returns_input():
+    """移除 0 个分量时原样返回输入矩阵，奇异值仍然是全部的奇异值。"""
+    rng = np.random.default_rng(11)
+    z = rng.standard_normal((300, 9))
+    singular, values = analysis.remove_components(z, 0)
+    assert values is z
+    np.testing.assert_allclose(singular, np.linalg.svd(z, compute_uv=False), rtol=1e-9, atol=0)
+
+
+def test_precomputed_median_matches_recomputed(cohort, cohort_matrix):
+    """传入预先算好的中位数时，结果与在函数内重新计算逐位相同。"""
+    _, matrix = cohort_matrix
+    block = chromosome_block(matrix, cohort["table"], 1)
+    median = np.median(block, axis=1)
+    recomputed = analysis.transform_chromosome(block, SVD, MIN_RPKM, blas_threads=0)
+    precomputed = analysis.transform_chromosome(block, SVD, MIN_RPKM, blas_threads=0, median=median)
+    assert np.array_equal(recomputed["values"], precomputed["values"])
+    assert np.array_equal(recomputed["singular_values"], precomputed["singular_values"])
+    assert np.array_equal(recomputed["sd"], precomputed["sd"]) and np.array_equal(recomputed["mask"], precomputed["mask"])

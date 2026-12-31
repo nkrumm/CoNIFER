@@ -1,11 +1,14 @@
 """analyze：读取一组 RPKM 文本文件，逐染色体标准化并做奇异值分解。
 
-科学语义与旧版一致（见设计文档第 5.2 节）。性能上的改动有三处：
+科学语义与旧版一致（见设计文档第 5.2 节）。性能上的改动有四处：
   1. 文件解析放入进程池并行执行，结果到达后立即写入内存映射临时文件，不在内存中累积；
   2. 标准分用一次广播运算完成，不再逐列调用 Python 函数；
-  3. 逐染色体处理，结果直接写入输出矩阵，不再为每条染色体的每个样本建一张表。
+  3. 逐染色体处理，结果直接写入输出矩阵，不再为每条染色体的每个样本建一张表；
+  4. 移除主成分时用格拉姆矩阵的特征分解代替奇异值分解（见 remove_components），
+     每条染色体的中位数只计算一次。
 """
 
+import contextlib
 import multiprocessing
 import os
 
@@ -103,31 +106,50 @@ def load_rpkm_matrix(files, num_probes, temp_path, workers):
     return kept, matrix[:filled]
 
 
-def svd_with_thread_limit(matrix, blas_threads):
-    """做奇异值分解；blas_threads 大于 0 时限制线性代数库的线程数。
-
-    实测在虚拟机等处理器资源紧张的环境里，6 个 BLAS 线程反而比 2 个慢很多，
-    而最优线程数随机器变化，因此做成命令行选项，默认不改动库的设置。
-    """
+def _limited_threads(blas_threads):
+    """返回上下文管理器，把线性代数库的线程数限制为 blas_threads；为 0 或没有 threadpoolctl 时不做限制。"""
     if blas_threads > 0:
         try:
             from threadpoolctl import threadpool_limits
         except ImportError:
-            threadpool_limits = None
-        if threadpool_limits is not None:
-            with threadpool_limits(limits=blas_threads):
-                return np.linalg.svd(matrix, full_matrices=False)
-    return np.linalg.svd(matrix, full_matrices=False)
+            pass
+        else:
+            return threadpool_limits(limits=blas_threads)
+    return contextlib.nullcontext()
 
 
-def transform_chromosome(matrix, svd, min_rpkm, blas_threads=0):
-    """对一条染色体的探针乘样本矩阵做标准化与奇异值分解。
+def remove_components(matrix, svd, blas_threads=0):
+    """移除 matrix（探针乘样本）的前 svd 个主成分，返回（全部奇异值, 重构后的矩阵）。
 
+    数学上与奇异值分解等价。记 z 的奇异值分解为 U Σ Vᵀ，移除前 k 个分量后的矩阵是
+    z − U_k Σ_k V_kᵀ = z − z V_k V_kᵀ，即 z 减去它在前 k 个右奇异向量张成的子空间上的投影。
+    右奇异向量与奇异值由格拉姆矩阵 zᵀz 的特征分解得到：特征向量就是右奇异向量，特征值的平方根就是奇异值。
+    这样做快一个数量级：矩阵乘法是高度优化的通用例程，而 LAPACK 奇异值分解的双对角化步骤
+    在探针远多于样本的细高矩阵上并行效率很低。
+    与直接做奇异值分解相比，重构数值与奇异值的差异都在 1e-12 量级以内（实测见基准报告）。
+    """
+    k = min(svd, matrix.shape[1])
+    with _limited_threads(blas_threads):
+        eigenvalues, eigenvectors = np.linalg.eigh(matrix.T @ matrix)
+    # eigh 按特征值升序返回；反过来就是按奇异值降序
+    singular_values = np.sqrt(np.maximum(eigenvalues[::-1], 0.0))
+    if k == 0:
+        return singular_values, matrix
+    top = np.ascontiguousarray(eigenvectors[:, ::-1][:, :k])
+    with _limited_threads(blas_threads):
+        return singular_values, matrix - (matrix @ top) @ top.T
+
+
+def transform_chromosome(matrix, svd, min_rpkm, blas_threads=0, median=None):
+    """对一条染色体的探针乘样本矩阵做标准化与主成分移除。
+
+    median 为各探针在全部样本上的中位数；调用方已经算过时传入，不再重复计算。
     返回字典：median 与 sd 为全部探针的统计量，mask 标出保留的探针，
     singular_values 为奇异值，values 为移除前 svd 个分量后重构的矩阵。
     """
     n_samples = matrix.shape[1]
-    median = np.median(matrix, axis=1)
+    if median is None:
+        median = np.median(matrix, axis=1)
     sd = np.std(matrix, axis=1)
     mask = median >= min_rpkm
     kept_rows = np.flatnonzero(mask)
@@ -144,10 +166,8 @@ def transform_chromosome(matrix, svd, min_rpkm, blas_threads=0):
             f"涉及探针文件的行号：{rows}。请提高 --min_rpkm 或从探针文件中剔除这些探针。"
         )
     z = (matrix[mask, :] - median[mask, None]) / sd[mask, None]
-    u, s, vt = svd_with_thread_limit(z, blas_threads)
-    k = min(svd, s.shape[0])
-    values = (u[:, k:] * s[k:]) @ vt[k:]
-    return {"median": median, "sd": sd, "mask": mask, "singular_values": s, "values": values}
+    singular_values, values = remove_components(z, svd, blas_threads)
+    return {"median": median, "sd": sd, "mask": mask, "singular_values": singular_values, "values": values}
 
 
 def sample_standard_deviations(store):
@@ -207,7 +227,7 @@ def run_analyze(args):
         chromosomes = table.chromosomes()
         log("初始化", "待处理的染色体：" + "、".join(probe_module.chromosome_label(c) for c in chromosomes))
 
-        # 第一遍：只计算统计量与掩码，确定每条染色体保留的探针，以便预先建立输出矩阵
+        # 第一遍：只计算中位数与掩码，确定每条染色体保留的探针，以便预先建立输出矩阵
         plans = []
         for chrom in chromosomes:
             rows = table.rows_for(chrom)
@@ -220,16 +240,16 @@ def run_analyze(args):
                     f"{probe_module.chromosome_label(chrom)} 保留的有效探针数（{kept_rows.size}）不多于样本数（{n_samples}）。"
                     "探针可能没有覆盖到这条染色体，请从探针文件中移除这些探针。"
                 )
-            plans.append((chrom, rows, mask))
+            plans.append((chrom, rows, mask, median))
 
-        probes_array = table.structured(np.concatenate([rows[mask] for _, rows, mask in plans]))
+        probes_array = table.structured(np.concatenate([rows[mask] for _, rows, mask, _ in plans]))
         row_ranges, singular_values, offset = {}, {}, 0
         with store_module.StoreWriter(output, probes_array, n_samples, store_module.VALUE_DTYPES[args.dtype]) as writer:
-            for chrom, rows, mask in plans:
+            for chrom, rows, mask, median in plans:
                 label = probe_module.chromosome_label(chrom)
                 log("运行", f"{label}：探针 {rows.size} 个，屏蔽中位数低于 {args.min_rpkm} 的探针 {rows.size - int(mask.sum())} 个")
                 block = np.ascontiguousarray(matrix[:, rows[mask]].T)
-                result = transform_chromosome(block, args.svd, args.min_rpkm, args.blas_threads)
+                result = transform_chromosome(block, args.svd, args.min_rpkm, args.blas_threads, median=median[mask])
                 writer.write_block(offset, result["values"])
                 count = int(mask.sum())
                 row_ranges[str(chrom)] = [offset, offset + count]

@@ -68,8 +68,8 @@ def build_parser():
     analyze.add_argument(
         "--blas-threads",
         type=int,
-        default=0,
-        help="奇异值分解时线性代数库的线程数，0 表示不改动库的默认设置。在虚拟机等资源紧张的环境里，设为 2 往往更快",
+        default=2,
+        help="线性代数库的线程数，默认 2，0 表示不改动库的默认设置。实测在虚拟机等资源紧张的环境里，线程数等于处理器核心数时特征分解反而会慢上百倍",
     )
     analyze.set_defaults(run="analyze")
 
