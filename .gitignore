@@ -1,0 +1,19 @@
+# Python 运行与构建残留
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 运行产物与临时文件
+logs/
+*.log
+*.tmp
+
+# 分析输出目录（矩阵存储格式）
+*.conifer/

@@ -1,0 +1,9 @@
+# 全仓库文本文件统一使用换行符（LF）检出，保证 Windows 与 Linux 上的文件内容一致。
+* text=auto eol=lf
+*.png binary
+*.pdf binary
+*.bam binary
+*.bai binary
+*.hdf5 binary
+*.h5 binary
+*.npy binary
