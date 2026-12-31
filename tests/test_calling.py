@@ -151,3 +151,36 @@ def test_write_calls_format(tmp_path):
 def test_invalid_window_raises():
     with pytest.raises(calling.CallError):
         calling.smooth_values(np.zeros((30, 2)), window=10)
+
+
+def test_nearest_search_matches_full_scan(monkeypatch):
+    """就近查找与扫描整条序列的结果相同，包括跨越多次分块与找不到的情形。"""
+    monkeypatch.setattr(calling, "REFINE_CHUNK", 3)
+    rng = np.random.default_rng(5)
+    condition = rng.random(50) < 0.3
+    for position in range(51):
+        before = np.flatnonzero(condition[:position])
+        after = np.flatnonzero(condition[position:])
+        assert calling._last_before(condition, position, -1) == (int(before[-1]) if before.size else -1)
+        assert calling._first_from(condition, position, -1) == (position + int(after[0]) if after.size else -1)
+    empty = np.zeros(10, dtype=bool)
+    assert calling._last_before(empty, 10, 0) == 0 and calling._first_from(empty, 0, 9) == 9
+
+
+def test_call_ending_without_inside_probe_reaches_last_probe():
+    """候选区段之后再也没有回到边界内的探针时，区段终点取最后一个探针。
+
+    构造：其余 59 个样本在后半段都是 −10，样本 s0 先是 +5（形成重复区段），随后是 +0.5。
+    随后的探针上 s0 的数值虽然低于阈值，但仍是远离均值的离群值，不算回到边界内。
+    """
+    n_probes, n_samples = 40, 60
+    values = np.zeros((n_probes, n_samples))
+    values[20:, 1:] = -10.0
+    values[20:30, 0] = 5.0
+    values[30:, 0] = 0.5
+    starts = np.arange(100, 100 + 10 * n_probes, 10)
+    stops = starts + 5
+    calls = calling.call_chromosome(values, [f"s{index}" for index in range(n_samples)], "chr1", starts, stops, 0.8)
+    duplications = [call for call in calls if call["sampleID"] == "s0" and call["state"] == "dup"]
+    assert duplications
+    assert all(call["stop"] == int(stops[-1]) for call in duplications)

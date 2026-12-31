@@ -16,6 +16,8 @@ from .probes import chromosome_label
 SMOOTH_WINDOW = 15
 # 边界细化时使用的标准差倍数
 REFINE_SD_MULTIPLIER = 3
+# 边界细化向两侧查找时每次检查的探针数
+REFINE_CHUNK = 4096
 
 HEADER = ("sampleID", "chromosome", "start", "stop", "state")
 
@@ -67,35 +69,40 @@ def merge_calls(calls):
     return merged
 
 
-def _last_index(condition, default):
-    """条件为真的最后一个下标；没有则为 default。"""
-    found = np.flatnonzero(condition)
-    return int(found[-1]) if found.size else default
+def _last_before(condition, position, default):
+    """position 之前最后一个满足 condition 的下标，没有则为 default；从 position 向前就近查找。"""
+    end = position
+    while end > 0:
+        begin = max(0, end - REFINE_CHUNK)
+        found = np.flatnonzero(condition[begin:end])
+        if found.size:
+            return begin + int(found[-1])
+        end = begin
+    return default
 
 
-def _first_index(condition, default):
-    """条件为真的第一个下标；没有则为 default。"""
-    found = np.flatnonzero(condition)
-    return int(found[0]) if found.size else default
+def _first_from(condition, position, default):
+    """position 起第一个满足 condition 的下标，没有则为 default；从 position 向后就近查找。"""
+    begin = position
+    while begin < condition.size:
+        end = min(condition.size, begin + REFINE_CHUNK)
+        found = np.flatnonzero(condition[begin:end])
+        if found.size:
+            return begin + int(found[0])
+        begin = end
+    return default
 
 
-def _refine(sample_values, mean, sd, runs, duplication):
-    """按旧版规则细化候选区间的边界，返回探针下标区间列表。"""
-    n_exons = sample_values.shape[0]
-    coordinates = []
-    for start, stop in runs:
-        if duplication:
-            new_start = _last_index(sample_values[:start] < mean[:start] + REFINE_SD_MULTIPLIER * sd[:start], 0)
-            new_stop = stop + _first_index(
-                sample_values[stop:] < mean[stop:] + REFINE_SD_MULTIPLIER * sd[stop:], n_exons - 1
-            )
-        else:
-            new_start = _last_index(sample_values[:start] > -mean[:start] - REFINE_SD_MULTIPLIER * sd[:start], 0)
-            new_stop = stop + _first_index(
-                sample_values[stop:] > -mean[stop:] - REFINE_SD_MULTIPLIER * sd[stop:], n_exons - 1
-            )
-        coordinates.append((new_start, new_stop))
-    return coordinates
+def _refine(inside, runs):
+    """按旧版规则细化候选区间的边界，返回探针下标区间列表。
+
+    inside 标出各探针上该样本是否已回到边界以内。
+    区段起点向前扩展到最近一个在边界内的探针，没有则为 0（染色体上的第一个探针）；
+    区段终点向后扩展到最近一个在边界内的探针，没有则为最后一个探针。
+    （旧版在后一种情形下误用样本数减一作为下标，得到没有意义的坐标。）
+    """
+    last = inside.size - 1
+    return [(_last_before(inside, start, 0), _first_from(inside, stop, last)) for start, stop in runs]
 
 
 def call_chromosome(values, samples, label, starts, stops, threshold):
@@ -107,6 +114,9 @@ def call_chromosome(values, samples, label, starts, stops, threshold):
     smoothed = smooth_values(values)
     mean = smoothed.mean(axis=1)
     sd = smoothed.std(axis=1)
+    # 各探针“均值加 3 倍标准差”与“均值减 3 倍标准差”两条边界
+    upper = mean + REFINE_SD_MULTIPLIER * sd
+    lower = -mean - REFINE_SD_MULTIPLIER * sd
     calls = []
     for column, sample in enumerate(samples):
         sample_values = smoothed[:, column]
@@ -115,8 +125,9 @@ def call_chromosome(values, samples, label, starts, stops, threshold):
             runs = find_runs(mask)
             if not runs:
                 continue
-            coordinates = _refine(sample_values, mean, sd, runs, duplication)
-            for start, stop in merge_calls(coordinates):
+            # 重复的区段向两侧扩展到数值低于上边界的探针；缺失的区段扩展到数值高于下边界的探针
+            inside = sample_values < upper if duplication else sample_values > lower
+            for start, stop in merge_calls(_refine(inside, runs)):
                 calls.append(
                     {
                         "sampleID": str(sample),
