@@ -2,6 +2,8 @@
 
 > Date: 2026-12-31. Branch: `feature/python3-port`. Raw data: `conifer_python3-port_benchmark_20261231.json` in the same directory.
 
+> Note added on 2026-12-31: this report records the state when the 0.3.0 port was completed. The synthetic alignment file used there had reads whose sequences were all A, quality values all I and read names one character long, so its compression ratio was far higher than that of real data. It therefore underestimated the cost of decompression and read-object creation and overestimated the gain of streaming counting over the legacy version; the legacy baseline of “10 million reads in 12.77 seconds” was likewise too optimistic, and with reads that resemble real data the legacy per-probe approach needs about 50 seconds even with only 1 million reads. The benchmark of the current implementation is in `conifer_performance_benchmark_20261231.md`.
+
 ## 1. Measurement environment
 
 | Item | Content |

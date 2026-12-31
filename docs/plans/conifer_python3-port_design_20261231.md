@@ -41,6 +41,7 @@ Every entry was confirmed by evidence; the evidence column says how.
 | D7 | `conifer.py`, line 86 | Two numeric arguments are swapped in an error message | Code reading | Fixed |
 | D8 | Whole file | Python 2 syntax, removed `np.float` and `np.bool`, old PyTables interfaces, old pysam interfaces, removed `locale.format` | Code reading | All ported |
 | D9 | `conifer.py`, line 679 | The default of `plotcalls --window` is the string `"50"`; adding it to an integer raises TypeError | Code reading | Default changed to an integer |
+| D10 | `conifer.py`, lines 368 and 376 | When boundary refinement finds no probe returning inside the band in the stop direction, it uses the number of samples minus one as a probe index and produces a meaningless stop coordinate | Code reading; the 0.3.0 port wrote an out-of-range index here, which crashes at threshold 0.8 on data with 194075 probes and 60 samples | Take the last probe, symmetric with “take the first probe if none is found” in the start direction |
 
 ## 5. Semantic contract
 
@@ -61,7 +62,7 @@ The following items are the acceptance criteria. “Kept” means identical to t
 - Kept: a sample whose read-count file has a different number of lines than the probe count is dropped with a warning (no misalignment after the D3 fix).
 - Kept: the median and the population standard deviation (0 degrees of freedom) of each probe are computed along the sample axis; the mask keeps probes whose median is not less than `min_rpkm`.
 - Kept: the z-score is the value minus the median, divided by the standard deviation.
-- Kept: a singular value decomposition of the matrix (`full_matrices=False`), reconstructing after zeroing the first `svd` singular values.
+- Kept: principal component removal on the matrix, reconstructing after zeroing the first `svd` components. 0.3.0 used a singular value decomposition; from 0.4.0 on, the eigendecomposition of the Gram matrix gives a mathematically equivalent result, with numerical differences at the 1e-12 level (see `conifer_performance_optimization_20261231.md`).
 - Kept: an error if a chromosome retains no more probes than the number of samples.
 - Fixed: all probes of the chromosome are taken (D1); the original crashes in the decomposition on probes with standard deviation 0, the new implementation gives a clear error and stops instead of silently changing the result.
 - Improvement: probes of one chromosome no longer have to be contiguous in the file; chromosomes are processed in ascending order.
@@ -70,6 +71,7 @@ The following items are the acceptance criteria. “Kept” means identical to t
 
 - Kept: smoothing is a 15-point Blackman window convolution with zero padding at the edges, as in the original.
 - Kept: thresholding yields candidate duplications and deletions; boundary refinement takes the last probe outside the candidate segment that lies inside the band of mean plus or minus 3 standard deviations; segments whose start is not greater than the previous segment's stop are merged.
+- Fixed: when no such probe is found in the stop direction, the last probe is taken (D10).
 - Kept: output columns and number formats are as in the original.
 - Kept: the content of the plots (thin lines for all samples, highlighted samples, gene names, genomic coordinate ticks, y-axis range from −3 to 3) is as in the original; colours, fonts and other appearance may differ.
 
@@ -123,6 +125,9 @@ The format version is written in `meta.json`; it is bumped on breaking changes, 
 The read-counting approach was changed after one design was rejected by measurement. The first design, “four `count()` calls per probe plus an inclusion–exclusion formula”, assumed that `count()` is a C-level loop. Measured with pysam 0.24.1, `count()` is no faster than a Python loop (about 0.4 µs per read), and the four index seeks per probe would make the total exceed the legacy version over 190000 probes; streaming counting was used instead. Streaming counting matched the original per-probe approach on the synthetic alignment file, including reads of length 1 and reads without an aligned sequence.
 
 Measured results are in `docs/benchmark/conifer_python3-port_benchmark_20261231.md`: about 3× for call and export, 3.4× for parallel rpkm (6.2× with the total taken from the index) and about 1.5× for analyze. analyze spends most of its time in the singular value decomposition, whose running time depends strongly on the linear algebra library's thread count, which is why the `--blas-threads` option was added.
+
+> Revision of 2026-12-31: the read-counting approach in the table above and this measured conclusion have been superseded by 0.4.0. That benchmark used synthetic reads with too high a compression ratio, underestimated the cost of decompression and read-object creation and therefore overestimated the gain of streaming counting over the legacy version. 0.4.0 splits the file on BGZF block boundaries and counts in one parallel pass, removes principal components with the eigendecomposition of the Gram matrix, and defaults `--blas-threads` to 2. The analysis, evidence and new measurements are in `conifer_performance_optimization_20261231.md` and `docs/benchmark/conifer_performance_benchmark_20261231.md`.
+
 ## 9. Testing and acceptance
 
 - `tests/reference.py` is a line-by-line transcription of the original algorithm (with D1 to D4 fixed), used as the reference and never optimized.

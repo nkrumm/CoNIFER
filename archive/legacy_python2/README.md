@@ -24,6 +24,7 @@ The current code is in `src/conifer/` (the Python 3 port, from version 0.3.0 on)
 | D4 | `conifer.py`, line 224 | `--write_sd` refers to the undefined variable `out.h5file_out` |
 | D5 | `conifer_functions.py`, lines 88 to 91 | Raises KeyError when the probe file header says `chromosome` |
 | D9 | `conifer.py`, line 679 | The default of `plotcalls --window` is a string; adding it to an integer raises TypeError |
+| D10 | `conifer.py`, lines 368 and 376 | When boundary refinement finds no probe returning inside the band in the stop direction, it uses the number of samples minus one as a probe index and produces a meaningless stop coordinate |
 
 ## Integrity check
 

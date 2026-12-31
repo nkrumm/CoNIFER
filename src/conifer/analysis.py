@@ -255,7 +255,7 @@ def run_analyze(args):
                 row_ranges[str(chrom)] = [offset, offset + count]
                 singular_values[str(chrom)] = [float(value) for value in result["singular_values"]]
                 offset += count
-                log("运行", f"{label}：奇异值分解完成，保留 {count} 个探针")
+                log("运行", f"{label}：主成分移除完成，保留 {count} 个探针")
             writer.finish(
                 {
                     "parameters": {"svd": int(args.svd), "min_rpkm": float(args.min_rpkm)},

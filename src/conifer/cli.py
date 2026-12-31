@@ -35,7 +35,7 @@ def build_parser():
         "--total-reads",
         choices=("scan", "index"),
         default="scan",
-        help="总读数的统计方式。scan（默认）逐条扫描整个文件，与旧版口径完全一致；index 直接读取索引中的统计数字，速度快得多，前提是索引与比对文件保持同步",
+        help="总读数的来源。scan（默认）逐条扫描整个文件统计，与旧版口径完全一致；index 改用索引中记录的统计数字，前提是索引与比对文件保持同步。两种模式的读数计数都要遍历一遍文件",
     )
     _add_workers(rpkm)
     rpkm.set_defaults(run="rpkm")
