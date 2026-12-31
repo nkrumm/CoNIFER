@@ -3,7 +3,9 @@
 用法（在仓库根目录执行）：
     python benchmarks/benchmark_synthetic.py             运行全部项目，输出 Markdown 表格
     python benchmarks/benchmark_synthetic.py --quick     缩小数据规模，只用于确认脚本能运行
-    python benchmarks/benchmark_synthetic.py --json 结果.json
+    python benchmarks/benchmark_synthetic.py --samples 500 --json 结果.json
+    python benchmarks/benchmark_synthetic.py --real-bam 子集.bam --real-probes 探针.txt
+        加入真实比对文件的读数计数项目（与合成项目分开报告）
 
 每个项目在独立子进程中分别运行旧版写法（tests/reference.py 中的逐行转写）与新实现，
 报告墙钟时间；在 Linux 上同时报告子进程的峰值常驻内存（/proc/self/status 的 VmHWM）。
@@ -12,6 +14,10 @@ analyze、call、export 三个项目按端到端流程比较，两边都包含�
 因此这三项的基线对旧版偏乐观。
 比对文件相关项目需要 pysam，没有安装时自动跳过。
 合成数据写在临时目录中，运行结束后删除。
+
+合成比对文件的读段带随机的序列与质量值、较长的读段名和 7 个辅助字段，
+使每条记录的大小与压缩比接近真实外显子数据（压缩后约 40 字节一条，压缩比约 8 倍）。
+早期版本的合成读段序列全是 A、读段名只有一个字符，压缩比过高，解压缩的开销被严重低估。
 """
 
 import argparse
@@ -44,6 +50,8 @@ HG19_LENGTHS = {
 # 读段长度与落在探针内的读段比例
 READ_LENGTH = 100
 ON_TARGET_FRACTION = 0.8
+# 随机序列与质量值的样本池大小：读段从池中取用，数据不可压缩且生成速度快
+READ_POOL = 20000
 SEED = 20261231
 SVD = 12
 
@@ -55,9 +63,10 @@ STAGE_LABELS = {
     "calling": "call 全流程（全部染色体，含读文件与写结果）",
     "export": "export 全流程（1 个样本，含读文件与写结果）",
     "rpkm_count": "rpkm 读数计数（194075 个探针）",
+    "rpkm_count_real": "rpkm 读数计数（真实比对文件子集）",
 }
-PARALLEL_STAGES = ("rpkm_loading", "analyze", "rpkm_count")
-INDEX_STAGES = ("rpkm_count",)
+PARALLEL_STAGES = ("rpkm_loading", "analyze", "rpkm_count", "rpkm_count_real")
+INDEX_STAGES = ("rpkm_count", "rpkm_count_real")
 
 
 def peak_rss_mb():
@@ -100,6 +109,8 @@ def generate_bam(directory, n_reads):
     """生成一个合成比对文件：24 条 hg19 染色体，读段大部分落在真实探针的坐标范围内。
 
     这样读数计数的基准才能反映旧版“每个探针一次索引定位”在 19 万个探针上的真实开销。
+    读段的序列与质量值取自随机样本池，读段名 39 个字符，带 7 个辅助字段，
+    记录的大小与压缩比接近真实数据，解压缩与创建读段对象的成本才不会被低估。
     """
     import pysam
 
@@ -124,19 +135,29 @@ def generate_bam(directory, n_reads):
     ref_ids = np.concatenate([on_tid, off_tid])
     positions = np.concatenate([on_pos, off_pos])
     ordering = np.lexsort((positions, ref_ids))
+    bases = np.array(list("ACGT"))
+    quality_codes = rng.integers(35, 80, size=(READ_POOL, READ_LENGTH), dtype=np.int32)
+    sequences = ["".join(bases[codes]) for codes in rng.integers(0, 4, size=(READ_POOL, READ_LENGTH))]
+    qualities = [codes.astype(np.int32) for codes in quality_codes]
     path = os.path.join(directory, "bench.bam")
-    sequence, qualities = "A" * READ_LENGTH, pysam.qualitystring_to_array("I" * READ_LENGTH)
     with pysam.AlignmentFile(path, "wb", header=header) as handle:
         for index in ordering:
+            index = int(index)
+            reference, position = int(ref_ids[index]), int(positions[index])
             alignment = pysam.AlignedSegment(header)
-            alignment.query_name = "r"
-            alignment.flag = 0
-            alignment.reference_id = int(ref_ids[index])
-            alignment.reference_start = int(positions[index])
+            alignment.query_name = f"A00670:1:H5CVC:1:1101:{index:05d}:{index % 2000:04d} 1:N:0:ACGT"
+            alignment.flag = (99, 147, 163, 83)[index % 4]
+            alignment.reference_id = reference
+            alignment.reference_start = position
             alignment.mapping_quality = 60
             alignment.cigarstring = f"{READ_LENGTH}M"
-            alignment.query_sequence = sequence
-            alignment.query_qualities = qualities
+            alignment.next_reference_id = reference
+            alignment.next_reference_start = position + 150
+            alignment.template_length = 250 if index % 2 == 0 else -250
+            alignment.query_sequence = sequences[index % READ_POOL]
+            alignment.query_qualities = qualities[index % READ_POOL]
+            for tag, value in (("NM", index % 6), ("MD", f"{READ_LENGTH - index % 6}"), ("MC", f"{READ_LENGTH}M"), ("MQ", 60), ("AS", 90), ("XS", 81), ("RG", "S1")):
+                alignment.set_tag(tag, value)
             handle.write(alignment)
     pysam.index(path)
 
@@ -158,7 +179,8 @@ def svd_count():
 def analysis_args(rpkm_dir, output, workers):
     from argparse import Namespace
 
-    return Namespace(probes=PROBES_FILE, rpkm_dir=rpkm_dir, output=output, svd=svd_count(), min_rpkm=1.0, write_svals="", plot_scree="", write_sd="", workers=workers, dtype="float64", blas_threads=0)
+    # 线程数取命令行的默认值
+    return Namespace(probes=PROBES_FILE, rpkm_dir=rpkm_dir, output=output, svd=svd_count(), min_rpkm=1.0, write_svals="", plot_scree="", write_sd="", workers=workers, dtype="float64", blas_threads=2)
 
 
 def chromosome_one(matrix):
@@ -253,7 +275,14 @@ def worker(stage, variant, data_dir, workers):
         rpkm_dir = os.path.join(data_dir, "rpkm")
         begin = clock()
         if variant == "old":
-            old_write_hdf5(os.path.join(data_dir, f"old_{os.getpid()}.hdf5"), rpkm_dir)
+            # 旧版写出的 HDF5 文件只用于计时，计完即删，避免在数据目录里留下大文件
+            legacy = os.path.join(data_dir, f"old_{os.getpid()}.hdf5")
+            try:
+                old_write_hdf5(legacy, rpkm_dir)
+            finally:
+                elapsed = clock() - begin
+                os.remove(legacy)
+            return elapsed, extra
         else:
             from conifer.analysis import run_analyze
 
@@ -307,14 +336,19 @@ def worker(stage, variant, data_dir, workers):
         os.remove(target)
         return clock() - begin, extra
 
-    if stage == "rpkm_count":
+    if stage in ("rpkm_count", "rpkm_count_real"):
         import pysam
 
         from conifer.probes import load_probes, resolve_contig_names
         from conifer.rpkm import count_probe_reference, count_reads
 
-        bam_path = os.path.join(data_dir, "bench.bam")
-        table = load_probes(PROBES_FILE)
+        if stage == "rpkm_count_real":
+            with open(os.path.join(data_dir, "real.json"), encoding="utf-8") as handle:
+                paths = json.load(handle)
+            bam_path, probes_path = paths["bam"], paths["probes"]
+        else:
+            bam_path, probes_path = os.path.join(data_dir, "bench.bam"), PROBES_FILE
+        table = load_probes(probes_path)
         begin = clock()
         if variant == "old":
             with pysam.AlignmentFile(bam_path, "rb") as handle:
@@ -324,6 +358,8 @@ def worker(stage, variant, data_dir, workers):
         else:
             counts, total = count_reads(bam_path, table, workers, "index" if variant == "new_index" else "scan")
         extra["reads"] = int(np.sum(counts))
+        extra["total"] = int(total)
+        extra["probes"] = len(table)
         return clock() - begin, extra
 
     raise ValueError(stage)
@@ -352,7 +388,7 @@ def run_subprocess(stage, variant, data_dir, workers, repeats):
 
 def render_markdown(results, settings, workers):
     lines = [
-        "| 项目 | 旧版写法 | 新实现（单进程） | 加速比 | 新实现（并行） | 加速比 | 新实现（并行，索读取总数） | 加速比 | 旧版峰值内存 | 新实现峰值内存（并行） |",
+        "| 项目 | 旧版写法 | 新实现（单进程） | 加速比 | 新实现（并行） | 加速比 | 新实现（并行，从索引取总读数） | 加速比 | 旧版峰值内存 | 新实现峰值内存（并行） |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for row in results:
@@ -362,7 +398,10 @@ def render_markdown(results, settings, workers):
             return "不可用" if payload["max_rss_mb"] is None else f"{payload['max_rss_mb']:.0f} MB"
 
         suffix = f"（{settings['samples']} 个样本）" if row["stage"] in ("rpkm_loading", "analyze") else ""
-        suffix = f"（{settings['reads'] // 1_000_000} 百万读段）" if row["stage"] == "rpkm_count" else suffix
+        if row["stage"] == "rpkm_count":
+            suffix = f"（{settings['reads'] // 1_000_000} 百万读段）"
+        elif row["stage"] == "rpkm_count_real" and "real" in settings:
+            suffix = f"（{row['old']['probes']} 个探针，{row['old']['total'] / 1e6:.1f} 百万条记录）"
         parallel_cells = f"{parallel['seconds']:.2f} 秒 | {old['seconds'] / parallel['seconds']:.1f} 倍 | " if parallel else "不适用 | 不适用 | "
         index_cells = f"{indexed['seconds']:.2f} 秒 | {old['seconds'] / indexed['seconds']:.1f} 倍 | " if indexed else "不适用 | 不适用 | "
         lines.append(
@@ -372,11 +411,12 @@ def render_markdown(results, settings, workers):
     return "\n".join(lines)
 
 
-def run_driver(quick, json_path, workers, repeats, stages_filter=None):
-    settings = {"samples": 8 if quick else 60, "reads": 1_000_000 if quick else 10_000_000}
+def run_driver(quick, json_path, workers, repeats, stages_filter=None, samples=None, real_bam=None, real_probes=None):
+    settings = {"samples": samples or (8 if quick else 60), "reads": 1_000_000 if quick else 10_000_000}
     os.environ["CONIFER_BENCH_SVD"] = "2" if quick else str(SVD)
     data_dir = tempfile.mkdtemp(prefix="conifer_benchmark_")
     results = []
+    bam_stages = ("rpkm_count", "rpkm_count_real")
     try:
         begin = time.perf_counter()
         from conifer.analysis import run_analyze
@@ -384,12 +424,16 @@ def run_driver(quick, json_path, workers, repeats, stages_filter=None):
         rpkm_dir = generate_rpkm_cohort(data_dir, settings["samples"])
         run_analyze(analysis_args(rpkm_dir, os.path.join(data_dir, "analysis.conifer"), workers))
         selected = None if not stages_filter else set(stages_filter.split(","))
-        needs_bam = selected is None or "rpkm_count" in selected
         # 供 call 与 export 两个端到端项目读取的旧版 HDF5 文件（不计入耗时）
         if selected is None or {"calling", "export"} & selected:
             old_write_hdf5(os.path.join(data_dir, "analysis_old.hdf5"), rpkm_dir)
+        if real_bam and real_probes:
+            # 真实比对文件与探针文件不复制，只把路径告诉子进程
+            settings["real"] = {"bam": os.path.abspath(real_bam), "probes": os.path.abspath(real_probes)}
+            with open(os.path.join(data_dir, "real.json"), "w", encoding="utf-8") as handle:
+                json.dump(settings["real"], handle)
         has_pysam = False
-        if needs_bam:
+        if selected is None or "rpkm_count" in selected:
             try:
                 generate_bam(data_dir, settings["reads"])
                 has_pysam = True
@@ -400,13 +444,17 @@ def run_driver(quick, json_path, workers, repeats, stages_filter=None):
             file=sys.stderr,
         )
 
-        stages = [stage for stage in STAGE_LABELS if (has_pysam or stage != "rpkm_count") and (selected is None or stage in selected)]
+        stages = [
+            stage
+            for stage in STAGE_LABELS
+            if (has_pysam or stage not in bam_stages)
+            and (stage != "rpkm_count_real" or "real" in settings)
+            and (selected is None or stage in selected)
+        ]
         for stage in stages:
-            row = {
-                "stage": stage,
-                "old": run_subprocess(stage, "old", data_dir, 1, repeats),
-                "new": run_subprocess(stage, "new", data_dir, 1, repeats),
-            }
+            # 旧版逐探针写法在真实文件上要跑几分钟，只跑一次
+            row = {"stage": stage, "old": run_subprocess(stage, "old", data_dir, 1, 1 if stage == "rpkm_count_real" else repeats)}
+            row["new"] = run_subprocess(stage, "new", data_dir, 1, repeats)
             if stage in PARALLEL_STAGES:
                 row["new_parallel"] = run_subprocess(stage, "new_parallel", data_dir, workers, repeats)
             if stage in INDEX_STAGES:
@@ -424,10 +472,13 @@ def run_driver(quick, json_path, workers, repeats, stages_filter=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--quick", action="store_true", help="缩小数据规模")
+    parser.add_argument("--samples", type=int, help="analyze 与 RPKM 读取项目的样本数，默认 60（快速模式 8）")
     parser.add_argument("--json", help="把结果写入 JSON 文件")
     parser.add_argument("--workers", type=int, default=0, help="并行进程数，0 表示使用全部处理器核心")
     parser.add_argument("--repeats", type=int, default=3, help="每个项目重复的次数，取最快的一次")
     parser.add_argument("--stages", help="只运行指定的项目，用逗号分隔，例如 analyze,rpkm_count")
+    parser.add_argument("--real-bam", help="真实比对文件的路径，加入读数计数的真实数据项目")
+    parser.add_argument("--real-probes", help="与 --real-bam 配套的探针文件路径")
     parser.add_argument("--worker", help=argparse.SUPPRESS)
     parser.add_argument("--data", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -437,7 +488,9 @@ def main():
         print(json.dumps({"seconds": seconds, "max_rss_mb": peak_rss_mb(), **extra}, ensure_ascii=False))
         return
     workers = args.workers or max(1, min(os.cpu_count() or 1, 32))
-    run_driver(args.quick, args.json, workers, max(1, args.repeats), args.stages)
+    run_driver(
+        args.quick, args.json, workers, max(1, args.repeats), args.stages, args.samples, args.real_bam, args.real_probes
+    )
 
 
 if __name__ == "__main__":
