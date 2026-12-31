@@ -7,6 +7,7 @@
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -131,6 +132,10 @@ def _longest_name(names):
     return max((len(str(value)) for value in names), default=0)
 
 
+# 一行文本及其换行符；末尾没有换行符的最后一行也能匹配
+_LINE_PATTERN = re.compile(r"[^\r\n]*(?:\r\n|[\r\n]|$)")
+
+
 def _looks_like_data(fields):
     """判断一行是否为数据行：前三列能分别解析为染色体、起点、终点。"""
     if len(fields) < 3:
@@ -178,7 +183,7 @@ def _parse_int(text, path, line_number, what):
 def load_probes(path):
     """读取探针文件，返回 ProbeTable。
 
-    先用向量化的快速解析（_parse_fast），解析耗时约为逐行解析的 2.4 分之一（实测见基准报告）；
+    先用向量化的快速解析（_parse_fast），解析耗时不到逐行解析的一半（实测见基准报告）；
     文件不规则时退回逐行解析（_parse_rows）。两条路径的结果相同，
     输入有错误时由逐行解析给出带行号的错误信息。
     """
@@ -186,6 +191,7 @@ def load_probes(path):
         data = handle.read()
     # 与文本模式读取一致，编码错误在这里抛出 UnicodeDecodeError
     text = data.decode("utf-8")
+    del data
     delimiter, has_header, columns = _detect_layout(text, path)
     table = _parse_fast(text, delimiter, columns, has_header)
     if table is None:
@@ -196,10 +202,13 @@ def load_probes(path):
 
 def _detect_layout(text, path):
     """确定分隔符、首行是否为表头，以及各列的下标。"""
-    with io.StringIO(text, newline="") as handle:
-        first = handle.readline()
-        while first and not first.strip():
-            first = handle.readline()
+    # 取首个非空行；按通用换行规则（LF、CRLF、单独的 CR）切分，与文本模式的逐行读取一致
+    for match in _LINE_PATTERN.finditer(text):
+        first = match.group()
+        if first.strip():
+            break
+    else:
+        first = ""
     if not first:
         raise ProbeError(f"探针文件为空：{path}")
 
@@ -220,6 +229,8 @@ def _detect_layout(text, path):
 _FAST_MAX_DIGITS = 18
 # 快速解析时文本列一次提取的宽度上限；更长的少数字段单独截取
 _FAST_MAX_WIDTH = 32
+# 快速解析时每次提取的行数，决定索引矩阵这一临时数组的大小
+_GATHER_ROWS = 65536
 
 
 def _parse_fast(text, delimiter, columns, has_header):
@@ -253,11 +264,11 @@ def _parse_fast(text, delimiter, columns, has_header):
     separators_before = np.searchsorted(separators, newlines, side="left")
     separators_per_line = np.diff(np.concatenate(([0], separators_before)))
     # 整行只有空白（空格、制表符、分隔符、换行符）的行为空行，
-    # 与逐行解析中“各字段去掉空白后都为空”的判断一致
+    # 与逐行解析中“各字段去掉空白后都为空”的判断一致。
+    # 用逻辑或按行归约，结果仍是布尔数组；用加法归约会先把整个数组转成 64 位整数
     is_space = is_newline | (raw == 32) | (raw == 9) | (raw == separator)
-    space_counts = np.add.reduceat(is_space, line_start, dtype=np.int64)
-    blank = space_counts == (newlines - line_start + 1)
-    kept = ~blank
+    kept = np.logical_or.reduceat(~is_space, line_start)
+    del is_space, is_newline
     if has_header:
         kept[np.flatnonzero(kept)[0]] = False
 
@@ -281,6 +292,7 @@ def _parse_fast(text, delimiter, columns, has_header):
         """取第 index 列的字符并补零到统一宽度：数字列右对齐，文本列左对齐。
 
         返回字符矩阵、各字段的起点与长度。指定 width_cap 时超过该宽度的字段只取开头部分。
+        分块提取，索引矩阵的大小只与块的大小有关，与文件的行数无关。
         """
         begin = (boundary[:, index] + (1 if index else 0)).astype(np.int32)
         length = (boundary[:, index + 1] - begin).astype(np.int32)
@@ -289,13 +301,20 @@ def _parse_fast(text, delimiter, columns, has_header):
         if width_cap is not None and width > width_cap:
             width = width_cap
         positions = np.arange(width, dtype=np.int32)[None, :]
-        if right_align:
-            margin = (width - length)[:, None]
-            inside, source = positions >= margin, positions - margin
-        else:
-            inside, source = positions < length[:, None], positions
-        indices = np.where(inside, begin[:, None] + source, raw.size + positions)
-        return np.take(extended, indices), begin, length
+        padded = np.empty((length.size, width), dtype=raw.dtype)
+        for low in range(0, length.size, _GATHER_ROWS):
+            high = min(low + _GATHER_ROWS, length.size)
+            if right_align:
+                source = positions - (width - length[low:high])[:, None]
+                outside = source < 0
+            else:
+                source = positions
+                outside = positions >= length[low:high, None]
+            # 字段之外的补齐位置都从 extended 末尾的第一个零读取
+            indices = source + begin[low:high, None]
+            indices[outside] = raw.size
+            padded[low:high] = np.take(extended, indices)
+        return padded, begin, length
 
     def integers(index):
         """解析十进制非负整数列；有空字段或非数字字符时返回 None。"""
@@ -303,28 +322,41 @@ def _parse_fast(text, delimiter, columns, has_header):
         width = padded.shape[1]
         if not length.all() or width > _FAST_MAX_DIGITS:
             return None
-        positions = np.arange(width, dtype=np.int64)
         is_digit = (padded >= 48) & (padded <= 57)
-        if not np.all(is_digit | (positions < (width - length)[:, None])):
+        padding = np.arange(width) < (width - length)[:, None]
+        if not np.all(is_digit | padding):
             return None
-        powers = 10 ** (width - 1 - positions)
-        return ((padded.astype(np.int64) - 48) * is_digit * powers).sum(axis=1)
+        # 从最高位起逐位“乘十加数”，每次只生成一个与行数等长的 64 位整数数组；
+        # 若按位权相乘再求和，会同时存在几个与字符矩阵同样大小的 64 位整数数组。
+        # 补齐位置上的零减 48 会回绕，乘以 is_digit 后归零
+        digits = (padded - 48) * is_digit
+        values = digits[:, 0].astype(np.int64)
+        for column in range(1, width):
+            values *= 10
+            values += digits[:, column]
+        return values
 
     def strings(index, as_object=False):
         """取第 index 列的文本，返回字符串数组及其长度。
 
         先按不超过 _FAST_MAX_WIDTH 的宽度提取，更长的少数字段再逐个从原文截取，
         避免个别超长的名称把整个字符矩阵撑大。尾部的补零不计入字符串。
-        as_object 为真时转成 Python 字符串的对象数组：定宽数组的宽度取最长的一个值，
-        个别超长名称会让它占用过多内存。名称两侧的空白按原样保留，与逐行解析一致。
+        as_object 为真时返回 Python 字符串的对象数组；需要定宽数组时，宽度取最长的一个字段。
+        名称两侧的空白按原样保留，与逐行解析一致。
         """
         padded, begin, length = gather(index, width_cap=_FAST_MAX_WIDTH)
         width = padded.shape[1]
-        values = np.empty(length.size, dtype=f"U{int(length.max())}")
-        values[:] = padded.view(f"{string_type}{width}").ravel()
-        for row in np.flatnonzero(length > width):
-            values[row] = text[begin[row] : begin[row] + length[row]]
-        return (values.astype(object) if as_object else values), length
+        values = padded.view(f"{string_type}{width}").ravel()
+        if string_type == "S":
+            values = values.astype(f"U{width}")
+        longer = np.flatnonzero(length > width)
+        if longer.size:
+            values = values.astype(object if as_object else f"U{int(length.max())}")
+            for row in longer:
+                values[row] = text[begin[row] : begin[row] + length[row]]
+        elif as_object:
+            values = values.astype(object)
+        return values, length
 
     labels, length = strings(columns["chr"])
     if not length.all():
