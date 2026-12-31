@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "conifer"
+version = "0.3.0"
+description = "CoNIFER: Copy Number Inference From Exome Reads (Python 3 port)"
+readme = "README.md"
+license = { text = "GPL-3.0-or-later" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Niklas Krumm" },
+    { name = "CoNIFER Python 3 port contributors" },
+]
+keywords = ["exome", "copy number variation", "CNV", "SVD"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+# 基础依赖：数值计算库、比对文件读取库，以及控制线性代数库线程数的小型工具库。
+dependencies = [
+    "numpy>=1.23",
+    "pysam>=0.22",
+    "threadpoolctl>=3.1",
+]
+
+[project.optional-dependencies]
+# 读取旧版 HDF5（层次数据格式第 5 版）分析文件。
+convert = ["h5py>=3.0"]
+# 绘图子命令 plot 与 plotcalls。
+plot = ["matplotlib>=3.5"]
+all = ["h5py>=3.0", "matplotlib>=3.5"]
+dev = ["pytest>=7", "h5py>=3.0", "matplotlib>=3.5"]
+
+[project.scripts]
+conifer = "conifer.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
