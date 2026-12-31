@@ -8,6 +8,7 @@
 """
 
 import argparse
+import os
 
 import numpy as np
 import pytest
@@ -180,3 +181,178 @@ def test_run_rpkm_via_cli(bam_path, tmp_path):
     assert probe == "1" and count == "11"
     # RPKM = 1e9 × 11 ÷ 100 ÷ 18
     assert value == f"{(1e9 * 11 / 100) / TOTAL_RECORDS:f}"
+
+
+# ---------------------------------------------------------------------------
+# 多个 BGZF 块的随机比对文件：检验按字节区间切分的单遍计数
+RANDOM_CONTIGS = [("1", 30000), ("2", 20000), ("X", 10000)]
+RANDOM_RECORDS = 6000
+RANDOM_FLAGS = [0, 1, 4, 83, 99, 256, 1024, 2048]
+# （CIGAR，读段长度）：含长度 1 的读段、没有比对序列的读段、带删除与插入的读段
+RANDOM_CIGARS = [
+    (None, 0), ("1M", 1), ("2M", 2), ("3M", 3), ("50M", 50), ("80M", 80),
+    ("20M5D30M", 50), ("10M2I60M", 72), ("40M3D", 40),
+]
+
+
+def _write_random_bam(path):
+    """写入约 6000 条随机记录（十几个块），返回记录总数。"""
+    rng = np.random.default_rng(20261231)
+    header = pysam.AlignmentHeader.from_dict({"HD": {"SO": "coordinate"}, "SQ": [{"SN": name, "LN": length} for name, length in RANDOM_CONTIGS]})
+    alignments = []
+    for index in range(RANDOM_RECORDS):
+        reference = int(rng.integers(0, len(RANDOM_CONTIGS)))
+        length = RANDOM_CONTIGS[reference][1]
+        cigar, size = RANDOM_CIGARS[int(rng.integers(0, len(RANDOM_CIGARS)))]
+        alignment = pysam.AlignedSegment(header)
+        alignment.query_name = f"r{index}"
+        alignment.flag = RANDOM_FLAGS[int(rng.integers(0, len(RANDOM_FLAGS)))]
+        alignment.reference_id = reference
+        alignment.reference_start = int(rng.integers(0, length - 100))
+        alignment.mapping_quality = 60
+        alignment.cigarstring = cigar
+        # 随机的序列与质量值几乎不可压缩，文件才有多个 BGZF 块
+        if size:
+            alignment.query_sequence = "".join(rng.choice(list("ACGT"), size=size))
+            alignment.query_qualities = pysam.qualitystring_to_array("".join(rng.choice(list("!IJBK"), size=size)))
+        alignments.append(alignment)
+    # 无位置的未比对读段排在最后
+    for index in range(7):
+        alignment = pysam.AlignedSegment(header)
+        alignment.query_name = f"u{index}"
+        alignment.flag = 4
+        alignment.reference_id = -1
+        alignment.reference_start = -1
+        alignment.cigarstring = "50M"
+        alignment.query_sequence = "A" * 50
+        alignment.query_qualities = pysam.qualitystring_to_array("I" * 50)
+        alignments.append(alignment)
+    alignments.sort(key=lambda item: (item.reference_id < 0, item.reference_id, item.reference_start))
+    with pysam.AlignmentFile(str(path), "wb", header=header) as handle:
+        for alignment in alignments:
+            handle.write(alignment)
+    pysam.index(str(path))
+    return len(alignments)
+
+
+def _random_table():
+    """每条染色体 120 个随机探针，外加几个宽度为 1 与首尾相接的探针。"""
+    rng = np.random.default_rng(7)
+    chromosomes, starts, stops = [], [], []
+    for index, (_, length) in enumerate(RANDOM_CONTIGS):
+        number = index + 1 if index < 2 else 23
+        for _ in range(120):
+            start = int(rng.integers(1, length - 300))
+            width = int(rng.integers(1, 200))
+            chromosomes.append(number)
+            starts.append(start)
+            stops.append(start + width)
+        for start in (1, 100, 100, 101, length - 5):
+            chromosomes.append(number)
+            starts.append(start)
+            stops.append(start + 1 if start != length - 5 else length)
+    return ProbeTable(
+        probe_id=np.arange(1, len(chromosomes) + 1, dtype=np.int64),
+        chromosome=np.array(chromosomes, dtype=np.int64),
+        start=np.array(starts, dtype=np.int64),
+        stop=np.array(stops, dtype=np.int64),
+        name=np.array(["P"] * len(chromosomes), dtype=object),
+    )
+
+
+@pytest.fixture(scope="module")
+def random_bam(tmp_path_factory):
+    path = tmp_path_factory.mktemp("random") / "random.bam"
+    total = _write_random_bam(path)
+    return str(path), total
+
+
+def _legacy_counts(path, table):
+    with pysam.AlignmentFile(path, "rb") as handle:
+        contigs = resolve_contig_names(table.chromosomes(), handle.references)
+        return [
+            rpkm.count_probe_reference(handle, contigs[int(chrom)], int(start), int(stop))
+            for chrom, start, stop in zip(table.chromosome, table.start, table.stop)
+        ]
+
+
+def test_byte_ranges_split_on_record_boundaries(random_bam):
+    """区间起点都是合法的 BGZF 块起点，并且同时是记录的起点；区间首尾相接覆盖整个文件。"""
+    path, _ = random_bam
+    with pysam.AlignmentFile(path, "rb") as handle:
+        header_end = handle.tell()
+    ranges = rpkm.byte_ranges(path, 24, header_end)
+    assert ranges is not None and len(ranges) > 3
+    assert ranges[0][0] == 0 and ranges[-1][1] == os.path.getsize(path)
+    assert all(low < high for low, high in ranges)
+    with open(path, "rb") as handle:
+        for low, _ in ranges[1:]:
+            assert rpkm._block_length(handle, low) is not None
+            assert rpkm._is_record_boundary(handle, low, header_end)
+    # 块中间的位置不是记录起点
+    with open(path, "rb") as handle:
+        assert not rpkm._is_record_boundary(handle, ranges[1][0] + 5, header_end)
+
+
+def test_ranges_match_legacy_on_random_file(random_bam):
+    """按字节区间单遍计数的探针读数与旧版逐探针循环一致，总记录数等于写入的记录数。"""
+    path, total = random_bam
+    table = _random_table()
+    expected = _legacy_counts(path, table)
+    assert sum(expected) > 1000
+    for workers in (1, 3):
+        counts, scanned = rpkm.count_reads(path, table, workers=workers)
+        assert counts.tolist() == expected
+        assert scanned == total
+    counts, from_index = rpkm.count_reads(path, table, workers=3, total_mode="index")
+    assert counts.tolist() == expected and from_index == total
+
+
+def test_many_ranges_match_single_range(random_bam, monkeypatch):
+    """区间数多与少、进程池与顺序执行，结果都相同。"""
+    path, total = random_bam
+    table = _random_table()
+    monkeypatch.setattr(rpkm, "BINS_PER_WORKER", 2)
+    few, _ = rpkm.count_reads(path, table, workers=1)
+    monkeypatch.setattr(rpkm, "BINS_PER_WORKER", 8)
+    many, many_total = rpkm.count_reads(path, table, workers=2)
+    assert few.tolist() == many.tolist() and many_total == total
+
+
+def test_fallback_when_split_is_not_on_record_boundary(random_bam, monkeypatch, capsys):
+    """切分点落在记录中间时，区间计数的结果不可信，必须回退到按基因组分块并给出警告。"""
+    path, total = random_bam
+    table = _random_table()
+    expected = _legacy_counts(path, table)
+    size = os.path.getsize(path)
+    middle = size // 2 + 1
+    monkeypatch.setattr(rpkm, "byte_ranges", lambda path, count, header_end: [(0, middle), (middle, size)])
+    counts, scanned = rpkm.count_reads(path, table, workers=1)
+    assert counts.tolist() == expected and scanned == total
+    assert "无法按块边界可靠切分" in capsys.readouterr().err
+
+
+def test_count_positions_matches_legacy_rule():
+    """向量化计数与逐条读段按旧版规则判断的结果一致，包括起点在 start − 1 的长短读段。"""
+    rng = np.random.default_rng(3)
+    starts = np.sort(rng.integers(1, 2000, size=40))
+    stops = starts + rng.integers(1, 60, size=40)
+    rows = np.arange(40)
+    plan = rpkm._SegmentPlan(rows, starts, stops)
+    positions = rng.integers(0, 2100, size=4000)
+    # 每条读段的末端：多数为起点加 50，少数为起点加 1（长度 1），个别没有比对序列（None）
+    endings = positions + 50
+    short = rng.random(4000) < 0.3
+    endings[short] = positions[short] + 1
+    missing = rng.random(4000) < 0.05
+    expected = np.zeros(40, dtype=np.int64)
+    for position, end, absent in zip(positions, endings, missing):
+        end = None if absent else int(end)
+        for row, start, stop in zip(rows, starts, stops):
+            if position >= start - 1 and position < stop and (position + 1 if end is None else end) > start:
+                expected[row] += 1
+    ends_ok = np.where(missing, False, endings >= positions + 2)
+    counted = np.zeros(40, dtype=np.int64)
+    found_rows, numbers = rpkm.count_positions(plan, positions, ends_ok)
+    counted[found_rows] = numbers
+    assert counted.tolist() == expected.tolist()
