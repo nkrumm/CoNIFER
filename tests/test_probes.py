@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from conifer import probes as probe_module
 from conifer.probes import (
     ProbeError,
     chromosome_label,
@@ -134,3 +135,95 @@ def test_bundled_probe_files(filename):
     assert table.start[0] == 69090 and table.stop[0] == 70008 and table.name[0] == "OR4F5"
     assert table.chromosome[-1] == 24
     assert table.chromosomes() == list(range(1, 25))
+
+
+def _regular_rows(count):
+    """3000 行左右的规则数据：染色体名的多种写法、空名称、带空白的名称、中文与超长名称、多出的第 5 列。"""
+    labels = ["1", "chr2", "X", "chrY", "22", "chrX", "24"]
+    names = ["GENE_A", "", " leading", "trailing ", "中文名", "A_VERY_LONG_GENE_NAME_EXCEEDING_TWENTY", "x"]
+    return "".join(
+        f"{labels[index % len(labels)]}\t{1000 + index}\t{1060 + index + index % 7}\t{names[index % len(names)]}\t+\n"
+        for index in range(count)
+    )
+
+
+def _assert_identical(fast, slow):
+    assert fast.probe_id.tolist() == slow.probe_id.tolist()
+    assert fast.chromosome.tolist() == slow.chromosome.tolist()
+    assert fast.start.tolist() == slow.start.tolist()
+    assert fast.stop.tolist() == slow.stop.tolist()
+    assert [str(value) for value in fast.name.tolist()] == [str(value) for value in slow.name.tolist()]
+    assert len(fast) == 3000
+
+
+def _parse_both(text):
+    try:
+        delimiter, has_header, columns = probe_module._detect_layout(text, "探针文件")
+    except ProbeError:
+        return None, None
+    fast = probe_module._parse_fast(text, delimiter, columns, has_header)
+    try:
+        slow = probe_module._parse_rows(text, delimiter, columns, has_header, "探针文件")
+    except ProbeError:
+        slow = None
+    return fast, slow
+
+
+@pytest.mark.parametrize(
+    "layout", ["header_lf", "no_header", "crlf", "comma", "blank_lines", "no_final_newline"]
+)
+def test_fast_path_matches_row_by_row_parsing(tmp_path, layout):
+    """规则文件走快速路径，结果与逐行解析逐元素相同。"""
+    text = HEADER_CHROMOSOME + _regular_rows(3000)
+    if layout == "no_header":
+        text = _regular_rows(3000)
+    elif layout == "crlf":
+        text = text.replace("\n", "\r\n")
+    elif layout == "comma":
+        text = text.replace("\t", ",")
+    elif layout == "blank_lines":
+        text = "\n" + text.replace("\t+\n", "\t+\n \t\n\n", 5)
+    elif layout == "no_final_newline":
+        text = text.rstrip("\n")
+
+    fast, slow = _parse_both(text)
+    assert fast is not None
+    _assert_identical(fast, slow)
+    _assert_identical(load_probes(_write(tmp_path / "probes.txt", text)), slow)
+
+
+@pytest.mark.parametrize(
+    "text, fragment",
+    [
+        ('1\t100\t200\t"quoted,name"\n', None),
+        ("1\t100\t200\tA\n2\t300\t400\tB\textra\n", None),
+        ("1\t 100\t200\tA\n", None),
+        ("1\t100\t200\tA\n1\t100\t200\r2\t1\t2\tB\r", None),
+        ("1\t100\t200\tA\x00B\n", None),
+        ("1\t-5\t200\tA\n", "超出允许范围"),
+        ("1\t100\t\tA\n", "表头"),
+        ("1\t100\t200\tA\n1\t99999999999999999999\t200\tB\n", "超出允许范围"),
+    ],
+    ids=["引号", "字段数不一致", "数字两侧有空格", "孤立的回车符", "名称含空字符", "负数", "空的终点", "超长整数"],
+)
+def test_irregular_files_fall_back_to_row_by_row_parsing(tmp_path, text, fragment):
+    """不规则文件不走快速路径：有错误时由逐行解析报告，没有错误时结果与逐行解析相同。"""
+    fast, slow = _parse_both(text)
+    assert fast is None
+    if fragment:
+        with pytest.raises(ProbeError) as info:
+            load_probes(_write(tmp_path / "probes.txt", text))
+        assert fragment in str(info.value)
+        return
+    table = load_probes(_write(tmp_path / "probes.txt", text))
+    assert table.chromosome.tolist() == slow.chromosome.tolist()
+    assert table.start.tolist() == slow.start.tolist()
+    assert table.stop.tolist() == slow.stop.tolist()
+    assert [str(value) for value in table.name.tolist()] == [str(value) for value in slow.name.tolist()]
+
+
+def test_bundled_probe_file_uses_fast_path():
+    """自带的 194075 行探针文件满足快速路径的条件。"""
+    text = (REPO_ROOT / "probe_files" / "probes.nimblegen.txt").read_bytes().decode("utf-8")
+    delimiter, has_header, columns = probe_module._detect_layout(text, "探针文件")
+    assert probe_module._parse_fast(text, delimiter, columns, has_header) is not None
